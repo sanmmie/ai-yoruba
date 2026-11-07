@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   savePending, listPending, getPending, deletePending, updatePending,
@@ -195,6 +195,69 @@ test('15) authentication failure stops automatic retries', async () => {
   assert.ok(getPending('req_auth001','u1'));
 });
 
+
+test('15b) provider error during recovery: classified, bounded retries, preserves original request ID/payload, pending retained after unsuccessful recovery; later successful replay reconciles and deletes pending', async () => {
+  savePending(baseRecord({ clientRequestId: 'req_proverr1', message: '?e alaye', sessionId: 'sess_1' }));
+  const calls = [];
+  let n = 0;
+  let history = [];
+  const ctrl = createRecoveryController({
+    getUser: () => ({ uid: 'u1' }),
+    getActiveSessionId: () => 'sess_1',
+    isProcessing: () => false,
+    onApplyHistory: async (_sid, updater) => { history = await updater(history); },
+    deps: {
+      streamChat: async (payload, handlers) => {
+        calls.push({ ...payload });
+        n++;
+        if (n < 3) throw Object.assign(new Error('provider failed'), { code: 'provider_error' });
+        handlers.onDone({ messageId: 'res_prov__assistant' });
+      },
+      getSessionData: async () => ({ history: [], draft: '' }),
+      saveSessionData: async () => {},
+      sleep: async () => {},
+      backoffDelayMs: () => 0,
+    },
+  });
+  await ctrl.run();
+  assert.equal(n, 3);
+  assert.equal(calls.length, 3);
+  for (const c of calls) {
+    assert.equal(c.clientRequestId, 'req_proverr1');
+    assert.equal(c.message, '?e alaye');
+    assert.equal(c.sessionId, 'sess_1');
+  }
+  assert.equal(classifyRecoveryError({ code: 'provider_error' }), 'retryable');
+  assert.equal(shouldAutoRetry({ attempt: 1, err: { code: 'provider_error' }, active: false }), true);
+  assert.equal(getPending('req_proverr1', 'u1'), null);
+  assert.equal(history.filter(m => m.role === 'assistant').length, 1);
+  assert.equal(history.find(m => m.role === 'assistant')?.messageId, 'res_prov__assistant');
+});
+
+test('15c) provider error during recovery: unsuccessful bounded retries retain pending record (not deleted)', async () => {
+  savePending(baseRecord({ clientRequestId: 'req_proverr2' }));
+  let n = 0;
+  const ctrl = createRecoveryController({
+    getUser: () => ({ uid: 'u1' }),
+    getActiveSessionId: () => 'sess_1',
+    isProcessing: () => false,
+    onApplyHistory: async () => {},
+    deps: {
+      streamChat: async () => { n++; throw Object.assign(new Error('provider failed'), { code: 'provider_error' }); },
+      getSessionData: async () => ({ history: [], draft: '' }),
+      saveSessionData: async () => {},
+      sleep: async () => {},
+      backoffDelayMs: () => 0,
+    },
+  });
+  await ctrl.run();
+  assert.equal(n, 3);
+  const rec = getPending('req_proverr2', 'u1');
+  assert.ok(rec, 'pending record must not be deleted after unsuccessful recovery');
+  assert.equal(rec.clientRequestId, 'req_proverr2');
+  assert.equal(rec.message, 'Bawo ni?');
+  assert.equal(rec.status, 'paused');
+});
 test('16) invalid payload does not auto-resubmit', async () => {
   savePending(baseRecord({ clientRequestId: 'short', message: 'x' })); // invalid clientRequestId format
   let n = 0;

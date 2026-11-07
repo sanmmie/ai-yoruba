@@ -375,4 +375,80 @@ describe('handleChatStream race conditions (deterministic)', () => {
     expect(terminalFrames(writes).length).toBeLessThanOrEqual(1);
     expect(hasEvent(writes, 'error')).toBe(false);
   });
+
+  test('client disconnect after provider completion but before durable persistence -> no terminal SSE to dead client, settlement false once, persistence/markGenerated not reached (retry may regenerate provider output; uncertainty window)', async () => {
+    // Derived from actual implementation (aiHandlerV2.js): request 'close' sets
+    // cancelled+client_disconnect and aborts upstream; after finalMessage resolves,
+    // if (cancelled && cancelReason==='client_disconnect') it settles false and
+    // returns with no terminal SSE BEFORE session persistence/markGenerated.
+    // Provider may have completed server-side, but no durable generated state is
+    // recorded => generated reservation recovery cannot replay content; a retry
+    // with the same clientRequestId may re-reserve/regenerate depending on
+    // reservation state (not exactly-once provider execution).
+    jest.resetModules();
+    process.env.AI_STREAM_TIMEOUT_MS = '5000';
+    jest.doMock('firebase-admin', () => admin);
+    jest.doMock('../src/middleware/authz', () => authz);
+    jest.doMock('@anthropic-ai/sdk', () => Anthropic);
+    jest.doMock('../src/utils/adminLogger', () => ({ log: { info: jest.fn(), error: jest.fn(), warn: jest.fn() } }));
+    jest.doMock('../src/prompts/system', () => ({ SYSTEM_PROMPT: 'test system prompt' }));
+    const { handleChatStream } = require('../src/handlers/aiHandlerV2');
+
+    let finalRes;
+    const finalLatch = new Promise((res) => { finalRes = res; });
+    const handlers = {};
+    const stream = {
+      on: jest.fn((ev, fn) => { handlers[ev] = fn; return stream; }),
+      abort: jest.fn(() => { stream.aborted = true; }),
+      finalMessage: () => finalLatch,
+      aborted: false,
+    };
+    Anthropic.mockImplementation(() => ({ messages: { stream: jest.fn(() => stream) } }));
+    authz.authorize.mockResolvedValue({
+      uid: 'u1', plan: 'free', quota: { remaining: 9, limit: 10 },
+      reservationId: 'res_r', requestId: 'req_race', streamId: 's1',
+      idempotentReplay: null, recoverGenerated: false, userRef: {},
+    });
+    authz.settle.mockResolvedValue({ state: 'refunded' });
+    authz.markGenerated.mockResolvedValue(undefined);
+    let txEntered = 0;
+    const fakeDb = {
+      collection: jest.fn(() => fakeDb),
+      doc: jest.fn((id) => ({ ...fakeDb, id, collection: jest.fn(() => fakeDb), doc: jest.fn((d) => ({ ...fakeDb, id: d })) })),
+      orderBy: jest.fn(() => fakeDb),
+      get: jest.fn().mockResolvedValue({ docs: [] }),
+      runTransaction: jest.fn(async (fn) => {
+        txEntered++;
+        const tx = { get: jest.fn(async () => ({ exists: false, data: () => ({}) })), set: jest.fn() };
+        return fn(tx);
+      }),
+    };
+    admin.firestore.mockReturnValue(fakeDb);
+    admin.firestore.FieldValue = {
+      serverTimestamp: jest.fn(() => ({ __serverTimestamp: true })),
+      increment: jest.fn((n) => ({ __increment: n })),
+      delete: jest.fn(() => ({ __delete: true })),
+    };
+    admin.firestore.Timestamp = { fromMillis: jest.fn((ms) => ({ toMillis: () => ms })) };
+
+    const req = makeReq(baseBody);
+    const { res, writes } = makeRes();
+    const p = handleChatStream(req, res);
+    await flushMicrotasks();
+    handlers.text('provider completed content');
+    req._onClose(); // client disconnect detected before post-completion durable path
+    finalRes({});   // provider stream reaches final message
+    await p;
+
+    expect(terminalFrames(writes)).toHaveLength(0); // dead client, no terminal SSE
+    expect(res.end).toHaveBeenCalled();
+    expect(stream.abort).toHaveBeenCalled();
+    expect(authz.settle).toHaveBeenCalledTimes(1);
+    expect(authz.settle.mock.calls[0][1].success).toBe(false); // pre-durable => refundable/failure settlement path
+    expect(txEntered).toBe(0); // durable persistence not started
+    expect(authz.markGenerated).not.toHaveBeenCalled(); // no generated reservation state
+    // Ambiguity documented by assertion intent: reservation is settled as unsuccessful here;
+    // reservation/quota recoverability for same clientRequestId retry is governed by
+    // rateLimit/reservation state machine (not exercised by this handler-level mock).
+  });
 });
