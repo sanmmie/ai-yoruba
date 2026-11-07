@@ -17,6 +17,9 @@
 
 import { auth as _auth }  from './firebase-config.js';
 import { streamChat, newRequestId } from './api/stream.js';
+import { savePending, deletePending, updatePending } from './api/pendingRequests.js';
+import { createRecoveryController } from './api/recoveryController.js';
+import { reconcileRecoveredExchange, hasUserMessageForRequest } from './api/recoveryDedup.js';
 import {
   subscribeToSessions, teardownSubscription,
   loadSessions, getCache,
@@ -61,6 +64,9 @@ function D() {
     chatForm:            $('chat-form'),
     statusText:          $('status-text'),
     statusDot:           document.querySelector('.status-dot'),
+    recoveryBanner:      $('recovery-banner'),
+    recoveryText:        $('recovery-text'),
+    recoveryRetryBtn:    $('recovery-retry-btn'),
     clearButton:         $('clear-button'),
     charCount:           $('char-count'),
     sessionTitle:        $('current-session-title'),
@@ -80,6 +86,7 @@ function D() {
 // ── State ─────────────────────────────────────────────────────
 let currentUser = null, activeSessionId = null, conversationHistory = [];
 let isProcessing = false, isSidebarOpen = false, debounceTimer = null;
+let recoveryController = null, recoveryPausedId = null;
 let unsubPlan = null, currentPlan = 'free', dailyCount = 0;
 
 // ── Daily counter (UX hint — server enforces the real limit) ──
@@ -95,6 +102,30 @@ function setStatus(text, type = 'info') {
     d.statusDot.style.backgroundColor  = { error:'#ef476f', processing:'#ffd166', info:'#95d5b2' }[type] ?? '#95d5b2';
     d.statusDot.style.animationDuration = type === 'processing' ? '0.5s' : '2s';
   }
+}
+
+function setRecoveryUI(kind, extra = {}) {
+  const d = D();
+  const banner = d.recoveryBanner;
+  const textEl = d.recoveryText;
+  const btn = d.recoveryRetryBtn;
+  if (!banner || !textEl) return;
+  const msgs = {
+    recovering: 'Recovering interrupted request…',
+    reconnecting: 'Reconnecting…',
+    recovered: 'Previous response recovered.',
+    paused: 'Recovery paused.',
+    failed: 'Recovery failed.',
+    idle: null,
+  };
+  const msg = Object.prototype.hasOwnProperty.call(msgs, kind) ? msgs[kind] : null;
+  if (!msg) { banner.hidden = true; recoveryPausedId = null; if (btn) btn.hidden = true; return; }
+  banner.hidden = false;
+  textEl.textContent = msg;
+  const canRetry = kind === 'paused' || (kind === 'failed' && extra.canRetry);
+  recoveryPausedId = canRetry ? (extra.clientRequestId || recoveryPausedId) : null;
+  if (btn) { btn.hidden = !canRetry; btn.onclick = () => { if (recoveryPausedId && recoveryController) recoveryController.manualRetry(recoveryPausedId).catch(() => {}); }; }
+  if (kind === 'recovered') { setTimeout(() => { if (textEl.textContent === msg) { banner.hidden = true; } }, 4000); }
 }
 
 // ── DOM-safe message render ───────────────────────────────────
@@ -244,31 +275,43 @@ async function handleDelete(id) {
   // surfacing a real hang. Override via VITE_AI_TIMEOUT_MS.
   const AI_TIMEOUT_MS = parseInt(import.meta.env.VITE_AI_TIMEOUT_MS || '120000', 10);
 
-  async function callAI(message, _attempt = 0) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), AI_TIMEOUT_MS);
+  async function callAI(message, opts = {}) {
+    const ctrl = opts.signal ? null : new AbortController();
+    const signal = opts.signal || ctrl.signal;
+    const timer = setTimeout(() => { try { (ctrl || { abort(){} }).abort(); } catch {} if (opts.abort) try { opts.abort(); } catch {} }, AI_TIMEOUT_MS);
     let full = '';
     let donePayload = null;
+    const clientRequestId = opts.clientRequestId || newRequestId();
+    const sessionId = opts.sessionId || activeSessionId;
+    const tsUser = opts.timestamp || fmtTime();
+    const ownPending = !opts.reusePending;
     try {
+      if (ownPending) {
+        savePending({ clientRequestId, uid: currentUser?.uid || '', sessionId, message, mode: 'chat', regenerate: false, createdAt: Date.now(), updatedAt: Date.now(), status: 'pending', recoveryState: 'none', timestamp: tsUser });
+      } else {
+        updatePending(clientRequestId, currentUser?.uid || '', { status: 'recovering', recoveryState: 'recovering' });
+      }
       await streamChat(
-        { sessionId: activeSessionId, message, clientRequestId: newRequestId() },
+        { sessionId, message, clientRequestId, mode: opts.mode || 'chat', regenerate: !!opts.regenerate, expectedLastMessageId: opts.expectedLastMessageId },
         {
-          onDelta: (t) => { full += t || ''; },
+          onDelta: (t) => { full += t || ''; try { opts.onDelta?.(t); } catch {} },
           onDone: (payload) => { donePayload = payload || {}; },
           onError: (e) => {
             const code = e?.code || 'BACKEND_ERROR';
             const msg = e?.message || MSG.GENERIC_ERR;
             throw new AppError(msg, code);
           },
-          signal: ctrl.signal,
+          signal,
         }
       );
       clearTimeout(timer);
-      // An interrupted stream without completion must not be treated as success.
       if (!donePayload) throw new AppError(MSG.GENERIC_ERR, 'INCOMPLETE_STREAM');
-      return { text: full, done: donePayload };
+      return { text: full, done: donePayload, clientRequestId, ownPending };
     } catch (err) {
       clearTimeout(timer);
+      if (ownPending && err instanceof AppError && (err.code === 'UNAUTHORIZED' || err.code === 'CONSENT_REQUIRED')) {
+        updatePending(clientRequestId, currentUser?.uid || '', { status: 'paused', recoveryState: String(err.code).toLowerCase() });
+      }
       if (err?.name === 'AbortError') throw new AppError(MSG.TIMEOUT, 'TIMEOUT');
       if (err?.code === 'consent_required') throw new AppError(MSG.CONSENT, 'CONSENT_REQUIRED');
       if (err?.code === 'unauthenticated') throw new AppError('Kò sí ìgbàláàyè. Jọ̀wọ́ wọlé lẹ́ẹ̀kan sí i.', 'UNAUTHORIZED');
@@ -299,18 +342,19 @@ async function sendMessage() {
   setStatus(MSG.PROCESSING,'processing');
 
   const ts = fmtTime();
+  const clientRequestId = newRequestId();
   addMessage(message, true, ts);
-  conversationHistory.push({ role:'user', content:message, timestamp:ts });
+  if (!hasUserMessageForRequest(conversationHistory, clientRequestId, message)) conversationHistory.push({ role:'user', content:message, timestamp:ts, clientRequestId });
   addTypingIndicator();
 
   try {
-    const result = await callAI(message);
+    const result = await callAI(message, { clientRequestId, sessionId: activeSessionId, timestamp: ts });
     const response = typeof result === 'string' ? result : (result?.text || '');
     removeTypingIndicator();
     if (!response && !result?.done) throw new AppError(MSG.GENERIC_ERR, 'NO_RESPONSE');
     const rts = fmtTime();
     addAssistantMessage(response || '…', rts);
-    conversationHistory.push({ role:'assistant', content:response, timestamp:rts, messageId: result?.done?.messageId || null });
+    conversationHistory = reconcileRecoveredExchange(conversationHistory, { clientRequestId, userMessage: null, assistantMessage: { role:'assistant', content:response, timestamp:rts, messageId: result?.done?.messageId || null, clientRequestId } });
     bumpDaily();
 
     if (activeSessionId && currentUser) {
@@ -319,6 +363,7 @@ async function sendMessage() {
       await saveSessionData(currentUser.uid, activeSessionId, conversationHistory, '', newTitle);
       if (isFirst && newTitle) { if (D().sessionTitle) D().sessionTitle.textContent = newTitle; renderSessionList(); }
     }
+    if (result?.ownPending) deletePending(result.clientRequestId || clientRequestId, currentUser?.uid || '');
     setStatus(MSG.READY,'info'); logger.info('Message sent', { sessionId: activeSessionId });
   } catch (err) {
     removeTypingIndicator();
@@ -448,12 +493,36 @@ export async function initializeChat(user) {
     else conversationHistory.forEach(m => addMessage(m.content, m.role === 'user', m.timestamp));
     D().userInput.value = data.draft ?? ''; updateCharCount();
     renderSessionList(); setStatus(MSG.READY,'info'); D().userInput.focus();
+
+    // Phase 15: startup recovery runs only after auth resolved (user arg) and session restored.
+    try {
+      recoveryController = createRecoveryController({
+        getUser: () => currentUser,
+        getActiveSessionId: () => activeSessionId,
+        isProcessing: () => isProcessing,
+        onStatus: (kind, extra) => setRecoveryUI(kind, extra),
+        onApplyHistory: async (sessionId, updater) => {
+          if (sessionId !== activeSessionId) return;
+          conversationHistory = await updater(conversationHistory);
+          D().chatMessages.innerHTML = '';
+          if (!conversationHistory.length) addMessage(MSG.WELCOME, false);
+          else conversationHistory.forEach(m => (m.role === 'assistant' ? addAssistantMessage(m.content, m.timestamp) : addMessage(m.content, m.role === 'user', m.timestamp)));
+          if (currentUser && activeSessionId) {
+            try { await saveSessionData(currentUser.uid, activeSessionId, conversationHistory, D().userInput?.value ?? ''); } catch {}
+          }
+          renderSessionList();
+        },
+        deps: { streamChat, getSessionData, saveSessionData },
+      });
+      recoveryController.start();
+    } catch (e) { logger.warn('recovery controller init failed', e); }
     logger.info('Chat initialized', { uid: user.uid, sessionId });
   } catch (err) { logger.error('initializeChat failed', err); setStatus('Kò lè bẹ̀rẹ̀ ìbánisọ̀rọ̀','error'); throw err; }
 }
 
 export function teardownChat() {
   teardownSubscription(); unsubPlan?.(); unsubPlan = null;
+  try { recoveryController?.stop?.(); } catch {} recoveryController = null; recoveryPausedId = null;
   clearTimeout(debounceTimer);
   if (currentUser && activeSessionId && dom.userInput?.value)
     saveDraft(currentUser.uid, activeSessionId, dom.userInput.value).catch(() => {});

@@ -55,3 +55,41 @@ test('preserves Yoruba diacritics in data payloads', () => {
   const events = parseSSE(`event: delta\ndata: ${JSON.stringify({ text })}\n\nevent: done\ndata: {"ok":true}\n\n`);
   assert.equal(JSON.parse(events[0].data).text, text);
 });
+
+test('yields done and error as distinct named events', () => {
+  const events = parseSSE('event: done\ndata: {"messageId":"m1"}\n\nevent: error\ndata: {"code":"provider_error","message":"Generation failed."}\n\n');
+  assert.deepEqual(events.map(e => e.event), ['done', 'error']);
+  assert.equal(JSON.parse(events[0].data).messageId, 'm1');
+  assert.equal(JSON.parse(events[1].data).code, 'provider_error');
+});
+
+test('yields a final buffered frame without a trailing blank-line terminator', () => {
+  const events = parseSSE('event: done\ndata: {"messageId":"z"}');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, 'done');
+  assert.equal(JSON.parse(events[0].data).messageId, 'z');
+});
+
+test('malformed data yields the raw string so the caller can surface parse_error', () => {
+  const events = parseSSE('event: delta\ndata: {not valid json}\n\n');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, 'delta');
+  assert.equal(events[0].data, '{not valid json}');
+});
+
+test('error followed by done: parser yields both in order (caller must not emit done after error)', () => {
+  const events = parseSSE('event: error\ndata: {"code":"firestore_persistence_error"}\n\nevent: done\ndata: {"messageId":"m1"}\n\n');
+  assert.equal(events.length, 2);
+  assert.equal(events[0].event, 'error');
+  assert.equal(events[1].event, 'done');
+  assert.equal(JSON.parse(events[1].data).messageId, 'm1');
+});
+
+test('empty input yields no events', () => {
+  assert.equal(parseSSE('').length, 0);
+});
+
+test('heartbeat comments do not produce events', () => {
+  const events = parseSSE(': ping\n\n: keepalive\n\n');
+  assert.equal(events.length, 0);
+});
